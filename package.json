@@ -1,0 +1,35 @@
+{
+  "name": "@local/dsh-context-manager",
+  "version": "0.2.0",
+  "description": "DSH 上下文管理：上下文占用告警、真实交接卡生成（handoff.py）与可修改审计、交接卡审核面板、一键跳转新会话（uiWorkspace.startSession 预填）。",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "private": true,
+  "engines": {
+    "node": ">=22"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true
+    }
+  },
+  "license": "MIT",
+  "files": [
+    "index.js",
+    "client.js",
+    "sessionlog.js",
+    "cordis.patch.yml",
+    "README.md"
+  ]
+}
