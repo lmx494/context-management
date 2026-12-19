@@ -272,6 +272,7 @@ window.__ModuleLoader__.load({
             busy === "jump" ? "跳转中…" : "跳转新会话") : null),
 
         cardState.generating ? h("div", { style: { opacity: 0.7, fontSize: "11px" } }, "handoff.py 正在解析会话日志…") : null,
+        cardState.genNote ? h("div", { style: { color: "#ffd27d", fontSize: "11px" } }, cardState.genNote) : null,
         cardState.genError ? h("div", { style: { color: "#ffb4ab", fontSize: "11px" } }, "生成失败：" + cardState.genError) : null,
         card && card.exists ? h("div", { style: { opacity: 0.65, fontSize: "11px", margin: "2px 0" } },
           "卡片 " + card.chars + " 字 · " + sid8(session) + " · " + (card.path || "")) : null,
@@ -307,7 +308,7 @@ window.__ModuleLoader__.load({
       var setCard = card[1];
       var edit = React.useState("");
       var setEdit = edit[1];
-      var cardState = React.useState({ generating: false, genError: null });
+      var cardState = React.useState({ generating: false, genError: null, genNote: null });
       var setCardState = cardState[1];
       var msg = React.useState("");
       var setMsg = msg[1];
@@ -336,7 +337,7 @@ window.__ModuleLoader__.load({
         getCard(session, noaudit).then(function (j) {
           if (!j) return;
           setCard(j.ok ? j : null);
-          setCardState({ generating: !!j.generating, genError: j.genError || null });
+          setCardState({ generating: !!j.generating, genError: j.genError || null, genNote: j.genNote || null });
           if (j.ok && j.text != null) setEdit(j.text);
           if (j.generating && !genTimer.current) {
             genTimer.current = setTimeout(function () {
@@ -383,9 +384,10 @@ window.__ModuleLoader__.load({
           }, st),
         }, label + suffix),
         isOpen ? h(Panel, {
-          data: data, session: session, card: card, cardState: cardState,
-          edit: edit, setEdit: setEdit, msg: msg, setMsg: setMsg,
-          busy: busy, setBusy: setBusy, audit: audit, reload: reload,
+          data: data, session: session,
+          card: card[0], cardState: cardState[0],
+          edit: edit[0], setEdit: setEdit, msg: msg[0], setMsg: setMsg,
+          busy: busy[0], setBusy: setBusy, audit: audit[0], reload: reload,
         }) : null);
     }
 

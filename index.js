@@ -21,7 +21,7 @@
  */
 
 import { existsSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync, appendFileSync, mkdirSync } from "node:fs";
-import { join, dirname, basename } from "node:path";
+import { join, dirname, basename, delimiter } from "node:path";
 import { homedir } from "node:os";
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
@@ -248,6 +248,20 @@ function depPaths() {
   };
 }
 
+/* handoff.py 的解压通道之一是 PATH 上的 zstd 命令；tg-account 的 zstd.exe
+ * 通常放在 <root>/bin，不在系统 PATH。把它前置进子进程 PATH，
+ * 否则 handoff.py 一律以「解压需要二选一」退出码 1 失败。 */
+function childEnv(P) {
+  const env = { ...process.env };
+  const binDir = P.root ? join(P.root, "bin") : "";
+  const exe = process.platform === "win32" ? "zstd.exe" : "zstd";
+  if (binDir && existsSync(join(binDir, exe))) {
+    const key = Object.keys(env).find((k) => k.toLowerCase() === "path") || "PATH";
+    env[key] = binDir + delimiter + (env[key] || "");
+  }
+  return env;
+}
+
 let _pyHit = null;
 function pyCmd() {
   const forced = depPaths().python;
@@ -466,12 +480,31 @@ function ensureCard(sid) {
     rec.error = "未找到 handoff.py：" + P.handoff;
     return rec;
   }
+  /* handoff.py 失败时降级到独立解析（有真实内容的卡），再不行才报错——
+   * 否则「生成交接卡」在缺 zstandard/zstd 的机器上永远只弹错误。 */
+  const fallback = (why) => {
+    const own = writeStandaloneCard(sid);
+    if (own && own.ok) {
+      rec.state = "ok";
+      rec.srcPath = cardMeta(sid).path;
+      rec.note = "handoff.py 失败（" + String(why).slice(0, 120) + "），已降级为会话日志解析";
+      rec.error = null;
+    } else {
+      rec.state = "error";
+      rec.error = String(why).slice(0, 300);
+    }
+    rec.at = Date.now();
+  };
   try {
-    const child = spawn(pyCmd(), handoffArgs(sid), { windowsHide: true });
+    const child = spawn(pyCmd(), handoffArgs(sid), { windowsHide: true, env: childEnv(P) });
     let out = "";
     child.stdout.on("data", (b) => {
       out += b.toString("utf8");
       if (out.length > 8000) out = out.slice(0, 8000);
+    });
+    child.stderr.on("data", (b) => {
+      out += "\n[stderr] " + b.toString("utf8");
+      if (out.length > 8000) out = out.slice(-8000);
     });
     child.on("error", (e) => {
       rec.state = "error";
@@ -479,7 +512,6 @@ function ensureCard(sid) {
       rec.error = String(e).slice(0, 200);
     });
     child.on("close", (code) => {
-      rec.at = Date.now();
       const src = parseCardPathLine(out);
       if (code === 0 && src) {
         const r = importHandoffCard(sid, src);
@@ -487,13 +519,13 @@ function ensureCard(sid) {
           rec.state = "ok";
           rec.srcPath = src;
         } else {
-          rec.state = "error";
-          rec.error = r.error;
+          fallback(r.error);
         }
       } else {
-        rec.state = "error";
-        rec.error = (out.match(/Error|错误|Traceback/) ? out.slice(0, 300) : "handoff.py 退出码 " + code + "：" + out.slice(0, 200));
+        const why = out.match(/Error|错误|Traceback|sys.exit/) ? out.slice(0, 300) : "handoff.py 退出码 " + code + "：" + out.slice(0, 200);
+        fallback(why);
       }
+      rec.at = Date.now();
     });
   } catch (e) {
     rec.state = "error";
@@ -509,6 +541,7 @@ function cardStatus(sid) {
     generating: !!(g && g.state === "running"),
     genState: g ? g.state : "idle",
     genError: g && g.state === "error" ? g.error : null,
+    genNote: g && g.note && Date.now() - (g.at || 0) < 10 * 60 * 1000 ? g.note : null,
     handoffReady: existsSync(depPaths().handoff),
   };
 }
