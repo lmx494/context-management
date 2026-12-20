@@ -1,5 +1,5 @@
 window.__ModuleLoader__.load({
-  id: "@local/dsh-context-manager",
+  id: "dsh-context-manager",
   factory: function (require) {
     var module = { exports: {} };
     var React = require("react");

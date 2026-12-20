@@ -1,6 +1,6 @@
 - insert:
     - id: context-manager
-      name: '@local/dsh-context-manager'
+      name: 'dsh-context-manager'
       config:
         enabled: true
         ctxWarnRatio: 0.8        # 上下文占用超过 80% 时触发告警
