@@ -21,11 +21,11 @@ DSH 本地插件：上下文占用告警 + 真实交接卡生成 / 审核 / 审�
 ```jsonc
 {
   "dependencies": {
-    "dsh-context-manager": "link:<你放插件的目录>"
+    "@lmxzsa/dsh-context-manager": "link:<你放插件的目录>"
   },
   "dsh": {
     "profile": {
-      "bundles": ["dsh-context-manager"]
+      "bundles": ["@lmxzsa/dsh-context-manager"]
     }
   }
 }
