@@ -1,5 +1,5 @@
 /**
- * sessionlog.js — 独立版会话日志读取（不依赖 tg-account / token-governance）
+ * sessionlog.js — 独立版会话日志读取（不依赖其他插件 / token-governance）
  *
  * DSH 会话日志：<DSH_HOME>/sessions/<workspace>/session-<sid>/session.v4.jsonl.zstd
  * 特点：zstd 多帧拼接（每个事件一帧左右），Node 的 zstdDecompressSync 只能解单帧，

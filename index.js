@@ -59,6 +59,7 @@ function cfg() {
     ctxCriticalRatio: 0.95,
     cardDir: "_local/context-cards",
     auditFile: "_local/context-audit.jsonl",
+    root: "",
     handoff: "",
     config: "",
     python: "",
@@ -225,22 +226,17 @@ function saveCard(sid, content, actor) {
  * 之后的查看/修改/跳转全部走我们自己的文件 + 哈希链审计——被交接的那份
  * 文件和被审计的是同一份，不存在「审的是 A、交的是 B」。
  *
- * 路径解析优先级：环境变量 > context-manager.json > _local/tg-account.json
- * 里记的 token-governance root（<root>/scripts/handoff.py、<root>/config.yaml）。
+ * 路径解析优先级：环境变量 > context-manager.json。配置里可以直接给
+ * handoff/config，或给 token-governance 的 root（推导 <root>/scripts/handoff.py、
+ * <root>/config.yaml）；不再探测任何其他插件的状态文件。
  * handoff.py 缺失时降级为骨架卡（genCard），功能不中断。 */
 
 function depPaths() {
   const env = (k) => (process.env[k] || "").trim();
-  let tgRoot = "";
-  try {
-    const tg = JSON.parse(readFileSync(join(STATE_DIR, "tg-account.json"), "utf8"));
-    if (tg && typeof tg.root === "string" && tg.root.trim()) tgRoot = tg.root.trim().replace(/\\/g, "/");
-  } catch {
-    /* 没装 tg-account 或没配 root：走自己 context-manager.json 里的显式路径 */
-  }
-  const under = (p) => (tgRoot ? join(tgRoot, p) : "");
+  const root = (env("CONTEXT_MANAGER_ROOT") || C.root || "").trim().replace(/\\/g, "/");
+  const under = (p) => (root ? join(root, p) : "");
   return {
-    root: tgRoot,
+    root,
     handoff: env("CONTEXT_MANAGER_HANDOFF") || C.handoff || under("scripts/handoff.py"),
     config: env("CONTEXT_MANAGER_CONFIG") || C.config || under("config.yaml"),
     python: env("CONTEXT_MANAGER_PYTHON") || C.python || "",
@@ -248,7 +244,7 @@ function depPaths() {
   };
 }
 
-/* handoff.py 的解压通道之一是 PATH 上的 zstd 命令；tg-account 的 zstd.exe
+/* handoff.py 的解压通道之一是 PATH 上的 zstd 命令；token-governance 的 zstd.exe
  * 通常放在 <root>/bin，不在系统 PATH。把它前置进子进程 PATH，
  * 否则 handoff.py 一律以「解压需要二选一」退出码 1 失败。 */
 function childEnv(P) {
@@ -314,7 +310,7 @@ function parseCardPathLine(out) {
 const genState = new Map(); // sid -> { state: running|ok|error, at, srcPath, error }
 const lastCtx = new Map();  // sid -> 最近一次 /ctx 上报的 ctxInfo，给骨架卡兜底用
 
-/* ---------------- 独立数据源（不装 tg-account 也能跑） ----------------
+/* ---------------- 独立数据源（唯一数据源：自读会话日志） ----------------
  * 会话日志索引常驻；stats 按 sid 缓存 3 秒，前端 5 秒轮询不会重复解压。 */
 const logIndex = createLogIndex(join(DSH_HOME, "sessions"));
 const statsCache = new Map(); // sid -> { at, stats }
@@ -328,6 +324,12 @@ const STATS_TTL = 3000;
 const sidWindowMemo = new Map();
 const modelWindowMemo = new Map();
 const WINDOW_NEG_TTL = 60000;
+
+/* 分母口径：contextWindow 的一半（1M 窗口按 500k 算）。
+ * 预留一半余量，提前告警，不等快满了才提示交接。 */
+function effectiveWindow(rawWindow) {
+  return rawWindow > 0 ? Math.floor(rawWindow / 2) : 0;
+}
 
 function rememberWindow(provider, model, window) {
   if (!window) return;
@@ -348,9 +350,10 @@ function resolveWindow(sid, stats, logPath) {
   const model = stats.model || "";
   const key = provider && model ? provider + "/" + model : model || provider || "";
   if (stats.window) {
-    rememberWindow(provider, model, stats.window);
-    sidWindowMemo.set(sid, { key, window: stats.window, at: Date.now() });
-    return stats.window;
+    const w = effectiveWindow(stats.window);
+    rememberWindow(provider, model, w);
+    sidWindowMemo.set(sid, { key, window: w, at: Date.now() });
+    return w;
   }
   const memo = sidWindowMemo.get(sid);
   if (memo && memo.key === key) {
@@ -364,12 +367,13 @@ function resolveWindow(sid, stats, logPath) {
   }
   const rc = logPath ? findLastRequestContext(logPath) : null;
   if (rc && rc.contextWindow) {
+    const w = effectiveWindow(rc.contextWindow);
     const rp = rc.provider || provider;
     const rm = rc.model || model;
-    rememberWindow(rp, rm, rc.contextWindow);
+    rememberWindow(rp, rm, w);
     const rk = rp && rm ? rp + "/" + rm : key;
-    sidWindowMemo.set(sid, { key: rk || key, window: rc.contextWindow, at: Date.now() });
-    return rc.contextWindow;
+    sidWindowMemo.set(sid, { key: rk || key, window: w, at: Date.now() });
+    return w;
   }
   sidWindowMemo.set(sid, { key, window: 0, at: Date.now() });
   return 0;
@@ -448,9 +452,9 @@ function writeStandaloneCard(sid) {
   const events = readTailEvents(found.path, { tailBytes: 4 * 1024 * 1024, maxFrames: 1200 });
   if (!events.length) return null;
   const stats = sessionStats(events);
-  // 交接卡的百分比也吃 window 解析（尾部 4MB 大概率够不到稀疏的 request/context）
+  // 交接卡的百分比也用有效窗口（contextWindow 的一半）
   const w = resolveWindow(sid, stats, found.path);
-  if (w && !stats.window) stats.window = w;
+  if (w) stats.window = w;
   const existed = cardMeta(sid).exists;
   const content = buildStandaloneCard(sid, events, stats);
   const p = cardPathFor(sid);
@@ -590,20 +594,15 @@ export function apply(ctx) {
       const session = url.searchParams.get("session") || "default";
 
       if (url.pathname.endsWith("/ctx")) {
-        // 上下文占用查询：前端轮询此接口，决定是否弹出告警按钮
-        // 注意：本插件不直接读取会话 token 用量；需前端结合 /tg-account/api/cost 的 ctxRatio 填充。
-        // 这里演示：前端若传 ctxRatio，按配置阈值返回告警级别；否则返回占位结构。
+        // 上下文占用查询：前端轮询此接口，决定是否弹出告警按钮。
+        // 唯一数据源是本插件自读会话日志（ctxFromOwnStats），不接受前端传入的
+        // 外部指标，避免与别的插件窗口口径打架。
         let body = "";
         req.on("data", (c) => { body += c; if (body.length > 65536) req.destroy(); });
         req.on("end", () => {
           try {
-            const v = JSON.parse(body || "{}");
-            let ctxInfo = v.ctxInfo || {};
-            // 前端没给（或没装 tg-account）→ 自己从会话日志算
-            if (!(typeof ctxInfo.ctxRatio === "number" && ctxInfo.ctxRatio > 0)) {
-              const own = ctxFromOwnStats(session);
-              if (own) ctxInfo = Object.assign({}, ctxInfo, own);
-            }
+            JSON.parse(body || "{}"); // 仍校验请求体是合法 JSON（空体当 {}）
+            const ctxInfo = ctxFromOwnStats(session) || {};
             lastCtx.set(session, ctxInfo);
             const alert = emitCtxAlert(ctxInfo);
             sendJson(res, 200, {
@@ -616,9 +615,9 @@ export function apply(ctx) {
               level: alert?.level || "ok",
               message: alert?.message || null,
               caps: { handoff: cardStatus(session).handoffReady ? "ready" : "missing" },
-              source: ctxInfo.source || (ctxInfo.ctxRatio > 0 ? "client" : "none"),
+              source: ctxInfo.source || "none",
               model: ctxInfo.model || null,
-              note: "ctxRatio 优先用前端传入（如 /tg-account/api/cost），否则插件自读会话日志",
+              note: "ctxRatio 由插件自读会话日志计算（最后一条 assistant/message 的 input+cacheRead / request/context 的 contextWindow）",
             });
           } catch {
             sendJson(res, 400, { ok: false, error: "请求体不是合法的 JSON" });
@@ -629,7 +628,7 @@ export function apply(ctx) {
 
       if (url.pathname.endsWith("/card")) {
         if (req.method === "POST") {
-          // 生成/刷新交接卡：body { session, ctxInfo? }
+          // 生成/刷新交接卡：body { session }
           // handoff.py 在时异步生成真卡（前端轮询 GET /card 拿结果）；缺失时同步写骨架卡。
           let body = "";
           req.on("data", (c) => { body += c; if (body.length > 65536) req.destroy(); });
@@ -637,7 +636,7 @@ export function apply(ctx) {
             try {
               const v = JSON.parse(body || "{}");
               const sid = v.session || session;
-              const ctxInfo = v.ctxInfo || lastCtx.get(sid) || {};
+              const ctxInfo = ctxFromOwnStats(sid) || lastCtx.get(sid) || {};
               lastCtx.set(sid, ctxInfo);
               if (cardStatus(sid).handoffReady) {
                 const rec = ensureCard(sid);
@@ -718,7 +717,7 @@ export function apply(ctx) {
 
       if (url.pathname.endsWith("/session/new")) {
         // 跳转新会话的审计登记：body { session(旧), newSession(新,可选), cardPath?, userInput? }
-        // 真正的「新建会话+预填」由前端 uiWorkspace.startSession 完成（同 tg-account）；
+        // 真正的「新建会话+预填」由前端 uiWorkspace.startSession 完成；
         // 前端在 sessions 快照里认出新 sid 后回调本接口补审计。
         // 不给 newSession 时只返回 prefill 文本，供手动粘贴的兜底路径。
         let body = "";
@@ -800,4 +799,5 @@ export const forTest = {
   parseCardPathLine,
   handoffArgs,
   depPaths,
+  effectiveWindow,
 };

@@ -6,13 +6,14 @@ window.__ModuleLoader__.load({
     var h = React.createElement;
 
     /*
-     * 纪律（沿用 tg-account 的三条）：
+     * 纪律（三条）：
      *  1. fail-open —— 桥不可达只显示占位，不抛错、不挡输入框。
      *  2. 不碰官方 DOM —— 只在自己的胶囊/面板里渲染。
      *  3. 写操作都要用户点击：生成卡、改卡、跳转；轮询全是 GET/只读 POST。
      *
-     * 上下文占用数据来自 /tg-account/api/cost（同源，可选）；没装 tg-account
-     * 时 ctxRatio 恒为 0，胶囊显示「上下文 --」，交接卡/跳转/审计不受影响。
+     * 上下文占用数据由本插件后端自读会话日志计算（POST /context-manager/api/ctx），
+     * 不依赖任何其他插件；读不到日志时返回 source=none，胶囊显示「上下文 --」，
+     * 交接卡/跳转/审计不受影响。
      */
     var API = "/context-manager/api";
     var hostCtx = null;
@@ -38,7 +39,7 @@ window.__ModuleLoader__.load({
     }
 
     /* 当前会话 id：sessions 快照 current 优先，其次被主视图持有的那个；
-       都拿不到退回 URL / "default"（与 tg-account 同一口径）。 */
+       都拿不到退回 URL / "default"。 */
     function currentSessionId() {
       try {
         var svc = getService("sessions");
@@ -84,28 +85,22 @@ window.__ModuleLoader__.load({
       }).then(function (r) { return r.json(); });
     }
 
-    /* 拉一次 tg-account 的成本（里面有真实 ctxRatio/ctxTokens/window），
-       再喂给本插件的 /ctx 换 level。tg-account 不在就返回 null。 */
+    /* 拉一次上下文占用：由本插件后端自读会话日志算 ctxRatio/ctxTokens/window
+       并给出 level。失败返回 null（胶囊保持占位，不影响其他功能）。 */
     function fetchCtx(session) {
-      return fetch("/tg-account/api/cost?session=" + encodeURIComponent(session), { credentials: "omit" })
-        .then(function (r) { return r.ok ? r.json() : null; })
-        .then(function (cost) {
-          var ctxInfo = cost && typeof cost === "object"
-            ? { ctxRatio: cost.ctxRatio, ctxTokens: cost.ctxTokens, window: cost.window }
-            : {};
-          return postJson(API + "/ctx?session=" + encodeURIComponent(session), { ctxInfo: ctxInfo })
-            .then(function (j) {
-              return {
-                level: (j && j.level) || "ok",
-                message: j && j.message,
-                ctxRatio: j && j.ctxRatio,
-                ctxTokens: j && j.ctxTokens,
-                window: j && j.window,
-                caps: j && j.caps,
-                source: j && j.source,
-                model: j && j.model,
-              };
-            });
+      return postJson(API + "/ctx?session=" + encodeURIComponent(session), {})
+        .then(function (j) {
+          if (!j) return null;
+          return {
+            level: j.level || "ok",
+            message: j.message,
+            ctxRatio: j.ctxRatio,
+            ctxTokens: j.ctxTokens,
+            window: j.window,
+            caps: j.caps,
+            source: j.source,
+            model: j.model,
+          };
         })
         .catch(function () { return null; });
     }
@@ -116,7 +111,7 @@ window.__ModuleLoader__.load({
         .catch(function () { return null; });
     }
 
-    /* ---------------- 一键跳转（抄 tg-account 的经过验证的做法） ---------------- */
+    /* ---------------- 一键跳转（调用宿主 uiWorkspace.startSession） ---------------- */
 
     /* 新会话首条消息：交接卡路径一行 + 用户这次输入。不内联卡全文（省 token）。 */
     function buildSwitchPrompt(sid, cardPath, userText) {
@@ -155,7 +150,7 @@ window.__ModuleLoader__.load({
     /* 新建会话 + 打开 + 预填输入框。不自动发送，按回车才发。
        uiWorkspace.startSession 内部自己 catch 失败，这里只代表「已发起」。
        注意顺序：必须先拍 sessions 快照再 startSession，否则新会话已经进列表，
-       fresh 永远为空，session:new 审计写不上（tg-account 同一坑）。 */
+       fresh 永远为空，session:new 审计写不上。 */
     function switchToNewSession(session, cardPath, userText, done) {
       var ws = getService("uiWorkspace");
       if (!ws || typeof ws.startSession !== "function") {
@@ -318,7 +313,7 @@ window.__ModuleLoader__.load({
       var setAudit = audit[1];
       var genTimer = React.useRef(0);
 
-      /* 每 5 秒：cost → /ctx → level。只拉状态，不碰卡片（避免刷 viewed 审计） */
+      /* 每 5 秒：/ctx → level。只拉状态，不碰卡片（避免刷 viewed 审计） */
       React.useEffect(function () {
         var stop = false;
         function tick() {

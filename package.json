@@ -33,5 +33,9 @@
     "sessionlog.js",
     "cordis.patch.yml",
     "README.md"
-  ]
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/lmx494/context-management.git"
+  }
 }

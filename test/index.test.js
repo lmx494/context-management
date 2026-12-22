@@ -2,7 +2,7 @@ import { strict as assert } from "node:assert";
 import { describe, it } from "node:test";
 import { forTest } from "../index.js";
 
-const { sha256, checkCtx, emitCtxAlert, genCard, cardPathFor, verifyAuditChain, newAuditRecord, cfg, sid8, parseCardPathLine, handoffArgs } = forTest;
+const { sha256, checkCtx, emitCtxAlert, genCard, cardPathFor, verifyAuditChain, newAuditRecord, cfg, sid8, parseCardPathLine, handoffArgs, effectiveWindow } = forTest;
 
 describe("cfg", () => {
   it("returns defaults with expected thresholds", () => {
@@ -157,6 +157,15 @@ describe("parseCardPathLine", () => {
   it("returns null without marker", () => {
     assert.equal(parseCardPathLine("no card here"), null);
     assert.equal(parseCardPathLine(""), null);
+  });
+});
+
+describe("effectiveWindow", () => {
+  it("uses half of the reported contextWindow as denominator", () => {
+    assert.equal(effectiveWindow(1000000), 500000);
+    assert.equal(effectiveWindow(200000), 100000);
+    assert.equal(effectiveWindow(0), 0);
+    assert.equal(effectiveWindow(undefined), 0);
   });
 });
 
