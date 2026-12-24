@@ -209,7 +209,7 @@ export function sessionStats(events) {
    可能隔几千个 seq），512KB/80 帧的常规尾部经常够不到 → window=0 → ctxRatio=0
    → 前端显示「上下文 0%」。这里从尾部向前逐帧找最近一条 request/context；
    maxFramesBack 封顶，避免超大日志每次轮询都全量解压（结果由调用方缓存）。 */
-export function findLastRequestContext(path, { tailBytes = 64 * 1024 * 1024, maxFramesBack = 8000 } = {}) {
+export function findLastRequestContext(path, { tailBytes = 8 * 1024 * 1024, maxFramesBack = 3000, maxScanMs = 300 } = {}) {
   let fd;
   try {
     fd = openSync(path, "r");
@@ -219,10 +219,15 @@ export function findLastRequestContext(path, { tailBytes = 64 * 1024 * 1024, max
     const buf = Buffer.alloc(len);
     readSync(fd, buf, 0, len, start);
     const offs = frameOffsets(buf);
+    const deadline = Date.now() + maxScanMs;
     let scanned = 0;
     for (let i = offs.length - 1; i >= 0 && scanned < maxFramesBack; i--, scanned++) {
+      // 硬性时间预算：host 内置 zstd 在部分环境逐帧解压极慢，绝不能长时间占满主线程
+      if (scanned > 0 && (scanned & 7) === 0 && Date.now() > deadline) break;
       try {
-        const text = zstdDecompressSync(buf.subarray(offs[i])).toString("utf8");
+        // 只喂单个帧（到下一个 magic 边界），避免某些 zstd 实现把后续全部帧一起解压
+        const end = i + 1 < offs.length ? offs[i + 1] : buf.length;
+        const text = zstdDecompressSync(buf.subarray(offs[i], end)).toString("utf8");
         if (!text.includes("request/context")) continue;
         for (const line of text.split("\n")) {
           if (!line.includes("request/context")) continue;
