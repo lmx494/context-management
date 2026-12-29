@@ -7,6 +7,8 @@
  * 3. 交接卡可修改：用户可在面板里修改卡片内容，修改后写回并留审计。
  * 4. 交接卡审计：每张卡片的创建/修改/查看都写入 SHA-256 哈希链审计日志，篡改任意一条都会断链。
  * 5. 会话跳转预填：修改完成后可点击跳转，把交接卡路径预填进新会话输入框（不自动发送）。
+ * 6. 交接卡引擎：内置 handoff.js 默认生成完整真卡（改过什么/关键片段/状态/下一步）；
+ *    token-governance 的 handoff.py 仅作可选增强（engine=external 时启用）。
  *
  * 安全：只读会话日志；只写 _local 目录；所有异常 fail-open，不阻断会话。
  *
@@ -15,7 +17,8 @@
  *   配置解析              cfg
  *   哈希链审计            newAuditRecord / appendAudit / verifyAuditChain
  *   交接卡                genCard / saveCard / readCard / cardPathFor
- *   真实交接卡(handoff.py) depPaths / pyCmd / handoffArgs / ensureCard / importHandoffCard
+ *   内置交接卡引擎      handoff.js（analyzeEvents / renderCard）+ sessionlog.js readAllEvents
+ *   外部引擎(可选)      depPaths / pyCmd / handoffArgs / ensureCard / importHandoffCard
  *   上下文告警            checkCtx / emitCtxAlert
  *   HTTP 路由             apply() 内的 handler（含 /session/new 审计登记）
  */
@@ -24,10 +27,13 @@ import { existsSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync
 import { join, dirname, basename, delimiter } from "node:path";
 import { homedir } from "node:os";
 import { createHash } from "node:crypto";
-import { spawn, spawnSync } from "node:child_process";
-import { createLogIndex, readTailEvents, sessionStats, buildStandaloneCard, findLastRequestContext } from "./sessionlog.js";
+import { spawn as nodeSpawn, spawnSync } from "node:child_process";
+import { createLogIndex, readTailEvents, readAllEvents, sessionStats, buildStandaloneCard, findLastRequestContext } from "./sessionlog.js";
 
 export const inject = ["webServer"];
+
+/* 外部引擎的进程启动函数；forTest.setSpawnImpl 可替换它做“内置引擎不 spawn”的断言。 */
+let spawnImpl = nodeSpawn;
 
 const DSH_HOME = (process.env.DSH_HOME || join(homedir(), ".dsh")).replace(/\\/g, "/");
 const STATE_DIR = join(DSH_HOME, "_local");
@@ -64,6 +70,7 @@ function cfg() {
     config: "",
     python: "",
     memoryRoot: "",
+    engine: "builtin", // builtin（内置 handoff.js，默认）| external（token-governance handoff.py）
   };
   const P = join(STATE_DIR, "context-manager.json");
   try {
@@ -80,6 +87,14 @@ const C = cfg();
 // 否则会拼出 _local/_local 双层目录（交接卡路径会发给新会话，必须干净）。
 const AUDIT_FILE = join(DSH_HOME, C.auditFile);
 const CARD_ROOT = join(DSH_HOME, C.cardDir);
+
+/* 交接卡引擎选择：环境变量 > context-manager.json。
+   builtin = 本项目的 handoff.js（默认，核心能力不依赖任何外部项目）；
+   external = token-governance 的 handoff.py（可选增强，装了且显式配置才用）。 */
+function engineMode() {
+  const v = String(process.env.CONTEXT_MANAGER_ENGINE || C.engine || "builtin").trim().toLowerCase();
+  return v === "external" ? "external" : "builtin";
+}
 
 /* ---------------- 哈希链审计 ---------------- */
 
@@ -219,17 +234,18 @@ function saveCard(sid, content, actor) {
   return ok;
 }
 
-/* ---------------- 真实交接卡（handoff.py，可选依赖） ----------------
+/* ---------------- 外部交接卡引擎（handoff.py，可选增强） ----------------
  *
- * 复用 token-governance 的 scripts/handoff.py：它从 DSH 会话日志里解析出
- * 「做到哪 + 下一步 + 数字」的真卡。生成成功后**导入**到本插件的 cardDir，
+ * 仅当显式配置 engine=external 且 handoff.py 存在时才启用 token-governance 的
+ * scripts/handoff.py。生成成功后**导入**到本插件的 cardDir，
  * 之后的查看/修改/跳转全部走我们自己的文件 + 哈希链审计——被交接的那份
  * 文件和被审计的是同一份，不存在「审的是 A、交的是 B」。
  *
  * 路径解析优先级：环境变量 > context-manager.json。配置里可以直接给
  * handoff/config，或给 token-governance 的 root（推导 <root>/scripts/handoff.py、
  * <root>/config.yaml）；不再探测任何其他插件的状态文件。
- * handoff.py 缺失时降级为骨架卡（genCard），功能不中断。 */
+ * 默认 builtin 不 spawn 外部进程；外部脚本缺失或失败时回落到内置 handoff.js
+ * （writeBuiltinCard），内置引擎也不可用（日志缺失/不可读）才写骨架卡。 */
 
 function depPaths() {
   const env = (k) => (process.env[k] || "").trim();
@@ -444,28 +460,33 @@ function writeSkeletonCard(sid, ctxInfo, reason) {
   return { ok, path: p };
 }
 
-function writeStandaloneCard(sid) {
-  /* 独立模式交接卡：自己解析会话日志尾部生成，比骨架卡有内容。
-     尾部窗口有限（约最近几轮），覆盖不到的部分在卡里明示。 */
+function writeBuiltinCard(sid) {
+  /* 内置引擎交接卡：读整份会话日志，由 handoff.js 做完整分析并渲染。
+     这是本项目默认的真卡来源，不依赖 token-governance。 */
   const found = logIndex.find(sid);
   if (!found) return null;
-  const events = readTailEvents(found.path, { tailBytes: 4 * 1024 * 1024, maxFrames: 1200 });
+  const events = readAllEvents(found.path);
   if (!events.length) return null;
   const stats = sessionStats(events);
-  // 交接卡的百分比也用有效窗口（contextWindow 的一半）
   const w = resolveWindow(sid, stats, found.path);
   if (w) stats.window = w;
-  const existed = cardMeta(sid).exists;
   const content = buildStandaloneCard(sid, events, stats);
+  if (!content) return null;
+  const existed = cardMeta(sid).exists;
   const p = cardPathFor(sid);
   const ok = writeFileAtomic(p, content);
   if (ok) {
     appendAudit(newAuditRecord(
       sid, p, existed ? "refreshed" : "created", "system",
-      "独立解析会话日志生成交接卡（无 handoff.py）",
+      "内置引擎（handoff.js）解析完整会话日志生成交接卡",
     ));
   }
   return { ok, path: p, stats };
+}
+
+/* 保留旧函数名，内部走内置引擎，保证外部调用方与测试不受影响。 */
+function writeStandaloneCard(sid) {
+  return writeBuiltinCard(sid);
 }
 
 function ensureCard(sid) {
@@ -479,19 +500,27 @@ function ensureCard(sid) {
   genState.set(sid, rec);
 
   if (!existsSync(P.handoff)) {
+    const own = writeStandaloneCard(sid);
+    if (own && own.ok) {
+      rec.state = "ok";
+      rec.srcPath = cardMeta(sid).path;
+      rec.note = "未找到 handoff.py，已回落到内置 handoff.js";
+      rec.at = Date.now();
+      return rec;
+    }
     rec.state = "error";
     rec.at = Date.now();
     rec.error = "未找到 handoff.py：" + P.handoff;
     return rec;
   }
-  /* handoff.py 失败时降级到独立解析（有真实内容的卡），再不行才报错——
-   * 否则「生成交接卡」在缺 zstandard/zstd 的机器上永远只弹错误。 */
+  /* handoff.py 失败时回落到内置 handoff.js（有真实内容的卡），再不行才报错——
+    * 否则「生成交接卡」在缺 zstandard/zstd 的机器上永远只弹错误。 */
   const fallback = (why) => {
     const own = writeStandaloneCard(sid);
     if (own && own.ok) {
       rec.state = "ok";
       rec.srcPath = cardMeta(sid).path;
-      rec.note = "handoff.py 失败（" + String(why).slice(0, 120) + "），已降级为会话日志解析";
+      rec.note = "handoff.py 失败（" + String(why).slice(0, 120) + "），已回落到内置 handoff.js";
       rec.error = null;
     } else {
       rec.state = "error";
@@ -500,7 +529,7 @@ function ensureCard(sid) {
     rec.at = Date.now();
   };
   try {
-    const child = spawn(pyCmd(), handoffArgs(sid), { windowsHide: true, env: childEnv(P) });
+    const child = spawnImpl(pyCmd(), handoffArgs(sid), { windowsHide: true, env: childEnv(P) });
     let out = "";
     child.stdout.on("data", (b) => {
       out += b.toString("utf8");
@@ -541,12 +570,14 @@ function ensureCard(sid) {
 
 function cardStatus(sid) {
   const g = genState.get(sid);
+  const mode = engineMode();
   return {
     generating: !!(g && g.state === "running"),
     genState: g ? g.state : "idle",
     genError: g && g.state === "error" ? g.error : null,
     genNote: g && g.note && Date.now() - (g.at || 0) < 10 * 60 * 1000 ? g.note : null,
-    handoffReady: existsSync(depPaths().handoff),
+    engine: mode,
+    handoffReady: mode === "external" ? existsSync(depPaths().handoff) : true,
   };
 }
 
@@ -614,7 +645,10 @@ export function apply(ctx) {
               window: ctxInfo.window || 0,
               level: alert?.level || "ok",
               message: alert?.message || null,
-              caps: { handoff: cardStatus(session).handoffReady ? "ready" : "missing" },
+              caps: {
+                engine: cardStatus(session).engine,
+                handoff: cardStatus(session).handoffReady ? "ready" : "missing",
+              },
               source: ctxInfo.source || "none",
               model: ctxInfo.model || null,
               note: "ctxRatio 由插件自读会话日志计算（最后一条 assistant/message 的 input+cacheRead / request/context 的 contextWindow）",
@@ -629,7 +663,8 @@ export function apply(ctx) {
       if (url.pathname.endsWith("/card")) {
         if (req.method === "POST") {
           // 生成/刷新交接卡：body { session }
-          // handoff.py 在时异步生成真卡（前端轮询 GET /card 拿结果）；缺失时同步写骨架卡。
+          // 默认用内置 handoff.js 同步生成真卡；engine=external 且 handoff.py 在时
+          // 才异步生成（前端轮询 GET /card 拿结果）；日志不可用时同步写骨架卡。
           let body = "";
           req.on("data", (c) => { body += c; if (body.length > 65536) req.destroy(); });
           req.on("end", () => {
@@ -638,21 +673,22 @@ export function apply(ctx) {
               const sid = v.session || session;
               const ctxInfo = ctxFromOwnStats(sid) || lastCtx.get(sid) || {};
               lastCtx.set(sid, ctxInfo);
-              if (cardStatus(sid).handoffReady) {
+              /* external 引擎且 handoff.py 就绪才走外部脚本；否则一律用内置 handoff.js。 */
+              if (cardStatus(sid).engine === "external" && cardStatus(sid).handoffReady) {
                 const rec = ensureCard(sid);
                 sendJson(res, 200, { ok: true, sid, generating: rec.state === "running", state: rec.state, error: rec.error || null });
                 return;
               }
-              // 降级链：先独立解析会话日志（有真实内容），再不行才骨架卡（都走审计）
-              const own = writeStandaloneCard(sid);
+              // 默认（内置引擎）：完整解析会话日志生成真卡；再不行才骨架卡（都走审计）
+              const own = writeBuiltinCard(sid);
               if (own && own.ok) {
                 const meta = cardMeta(sid);
-                sendJson(res, 200, { ok: true, sid, path: meta.path, chars: meta.chars, exists: meta.exists, generating: false, degraded: "session-log" });
+                sendJson(res, 200, { ok: true, sid, path: meta.path, chars: meta.chars, exists: meta.exists, generating: false, engine: "builtin" });
                 return;
               }
               const r = writeSkeletonCard(sid, ctxInfo, "会话日志不可用");
               const meta = cardMeta(sid);
-              sendJson(res, 200, { ok: r.ok, sid, path: meta.path, chars: meta.chars, exists: meta.exists, generating: false, degraded: true });
+              sendJson(res, 200, { ok: r.ok, sid, path: meta.path, chars: meta.chars, exists: meta.exists, generating: false, engine: "builtin" });
             } catch {
               sendJson(res, 400, { ok: false, error: "请求体不是合法的 JSON" });
             }
@@ -792,6 +828,7 @@ export const forTest = {
   emitCtxAlert,
   genCard,
   cardPathFor,
+  engineMode,
   verifyAuditChain,
   newAuditRecord,
   cfg,
@@ -800,4 +837,5 @@ export const forTest = {
   handoffArgs,
   depPaths,
   effectiveWindow,
+  setSpawnImpl(fn) { spawnImpl = typeof fn === "function" ? fn : nodeSpawn; },
 };

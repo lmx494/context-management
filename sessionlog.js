@@ -2,25 +2,32 @@
  * sessionlog.js — 独立版会话日志读取（不依赖其他插件 / token-governance）
  *
  * DSH 会话日志：<DSH_HOME>/sessions/<workspace>/session-<sid>/session.v4.jsonl.zstd
- * 特点：zstd 多帧拼接（每个事件一帧左右），Node 的 zstdDecompressSync 只能解单帧，
- * 所以按 magic (0x28B52FFD) 扫帧边界、逐帧解压；假阳性解压失败就跳过。
+ * 特点：zstd 多帧拼接（每个事件一帧左右）。尾部读按 magic (0x28B52FFD) 扫帧边界、
+ * 逐帧解压（限制窗口）；全量读（内置交接卡引擎）也按帧头逐帧解压：Node 22.15 的
+ * zstdDecompressSync 只解第一帧，Node 26 会解完整条拼接流，逐帧切分才能在两者上一致。
+ * 解析失败的假阳性或损坏帧直接跳过。
  *
  * 只读尾部：ctxTokens 取最后一条 assistant/message 的 usage，窗口取最后一条
  * request/context 的 contextWindow——都在日志尾部，不需要全量解压。
  *
  * 章节：
  *   findLog             按 sid 定位会话日志（常驻路径表 + 全量兜底）
- *   readTailEvents      尾部读 + 逐帧解压 + 解析 jsonl
+ *   readTailEvents      尾部读 + 逐帧解压 + 解析 jsonl（上下文告警用）
+ *   readAllEvents       逐帧解压整个文件 + 解析 jsonl（内置交接卡引擎用）
  *   sessionStats        ctxTokens / window / turns / steps / model
- *   buildStandaloneCard 从事件流生成交接卡 markdown
+ *   buildStandaloneCard 从事件流生成交接卡 markdown（委托 handoff.js）
  */
 
 import { readdirSync, statSync, openSync, readSync, closeSync } from "node:fs";
 import { join, basename, dirname } from "node:path";
 import { zstdDecompressSync } from "node:zlib";
+import { buildCardFromEvents } from "./handoff.js";
 
 const LOG_NAME = "session.v4.jsonl.zstd";
 const ZSTD_MAGIC = [0x28, 0xb5, 0x2f, 0xfd];
+const ZSTD_MAGIC_LE = 0xfd2fb528;
+const ZSTD_SKIPPABLE_MAGIC = 0x184d2a50;
+const ZSTD_SKIPPABLE_MASK = 0xfffffff0;
 const TAIL_BYTES = 1024 * 1024; // 1MB 尾部 ≈ 数百帧，足够覆盖最近几轮
 const MAX_FRAMES = 400;
 
@@ -122,6 +129,73 @@ function frameOffsets(buf) {
   return offs;
 }
 
+/* 返回从 start 开始的一个 zstd 帧（含可跳过帧）的字节长度；不是合法/完整帧返回 0。
+   按 RFC 8878 的帧头 + 3 字节 block header 解析，不靠搜索下一个 magic 切帧，
+   避免压缩数据里偶然出现 magic 时把真帧截断。 */
+function zstdFrameLength(buf, start) {
+  if (start < 0 || start + 4 > buf.length) return 0;
+  const magic = buf.readUInt32LE(start);
+  if ((magic & ZSTD_SKIPPABLE_MASK) === ZSTD_SKIPPABLE_MAGIC) {
+    if (start + 8 > buf.length) return 0;
+    const end = start + 8 + buf.readUInt32LE(start + 4);
+    return end <= buf.length ? end - start : 0;
+  }
+  if (magic !== ZSTD_MAGIC_LE) return 0;
+  let p = start + 4;
+  if (p >= buf.length) return 0;
+  const desc = buf[p++];
+  const fcsFlag = desc >> 6;
+  const singleSegment = (desc >> 5) & 1;
+  const checksum = (desc >> 2) & 1;
+  const dictFlag = desc & 3;
+  if (!singleSegment) p += 1; // Window_Descriptor
+  p += [0, 1, 2, 4][dictFlag]; // Dictionary_ID
+  p += fcsFlag === 0 ? (singleSegment ? 1 : 0) : fcsFlag === 1 ? 2 : fcsFlag === 2 ? 4 : 8;
+  if (p > buf.length) return 0;
+  for (;;) {
+    if (p + 3 > buf.length) return 0;
+    const header = buf[p] | (buf[p + 1] << 8) | (buf[p + 2] << 16);
+    p += 3;
+    const lastBlock = header & 1;
+    const blockType = (header >> 1) & 3;
+    const blockSize = header >> 3;
+    if (blockType === 3) return 0; // reserved
+    if (blockType === 1) p += 1; // RLE：块体 1 字节，解压后重复 blockSize 次
+    else p += blockSize; // Raw / Compressed：块体就是 blockSize 字节
+    if (p > buf.length) return 0;
+    if (lastBlock) break;
+  }
+  if (checksum) p += 4;
+  return p <= buf.length ? p - start : 0;
+}
+
+/* 整文件逐帧解压：按帧头长度切分后分别解压，兼容 Node 22.15（单帧语义）与 Node 26
+   （拼接流语义）；可跳过帧跳过，损坏/不完整帧跳过，并向前重新同步。 */
+function decodeAllFrames(buf) {
+  const chunks = [];
+  let offset = 0;
+  while (offset + 4 <= buf.length) {
+    const magic = buf.readUInt32LE(offset);
+    const skippable = (magic & ZSTD_SKIPPABLE_MASK) === ZSTD_SKIPPABLE_MAGIC;
+    if (!skippable && magic !== ZSTD_MAGIC_LE) {
+      offset += 1;
+      continue;
+    }
+    const len = zstdFrameLength(buf, offset);
+    if (!len) {
+      offset += 1;
+      continue;
+    }
+    if (!skippable) {
+      try {
+        chunks.push(zstdDecompressSync(buf.subarray(offset, offset + len)));
+      } catch { /* 坏帧跳过 */ }
+    }
+    offset += len;
+  }
+  return chunks;
+}
+
 /* 读日志尾部，逐帧解压，返回按 seq 排序的事件数组（旧→新）。
    maxFrames 限制解压帧数；tailBytes 限制读取量。 */
 export function readTailEvents(path, { tailBytes = TAIL_BYTES, maxFrames = MAX_FRAMES } = {}) {
@@ -137,8 +211,10 @@ export function readTailEvents(path, { tailBytes = TAIL_BYTES, maxFrames = MAX_F
     const events = [];
     // 只解最后 maxFrames 个候选帧（假阳性会解压失败被跳过）
     for (let i = Math.max(0, offs.length - maxFrames); i < offs.length; i++) {
+      const frameLen = zstdFrameLength(buf, offs[i]);
+      if (!frameLen) continue;
       try {
-        const text = zstdDecompressSync(buf.subarray(offs[i])).toString("utf8");
+        const text = zstdDecompressSync(buf.subarray(offs[i], offs[i] + frameLen)).toString("utf8");
         for (const line of text.split("\n")) {
           if (!line.trim()) continue;
           try {
@@ -147,6 +223,39 @@ export function readTailEvents(path, { tailBytes = TAIL_BYTES, maxFrames = MAX_F
           } catch { /* 坏行跳过 */ }
         }
       } catch { /* 假 magic 或截断帧：跳过 */ }
+    }
+    events.sort((a, b) => (a.seq || 0) - (b.seq || 0));
+    return events;
+  } catch {
+    return [];
+  } finally {
+    if (fd !== undefined) { try { closeSync(fd); } catch { /* 已关 */ } }
+  }
+}
+
+/* ---------------- 全量读取（内置交接卡引擎用） ---------------- */
+
+/* 读整个日志并解析全部事件。
+   交接卡要回看完整会话（目标、改过的文件、最早用量），不能只读尾部。
+   DSH 日志是多帧拼接；Node 22.15 的 zstdDecompressSync 只解第一帧，Node 26 会
+   一次解完整条流，所以这里按帧头长度切出每一帧再分别解压，两个版本结果一致。 */
+export function readAllEvents(path) {
+  let fd;
+  try {
+    fd = openSync(path, "r");
+    const size = statSync(path).size;
+    const buf = Buffer.alloc(size);
+    readSync(fd, buf, 0, size, 0);
+    const events = [];
+    for (const chunk of decodeAllFrames(buf)) {
+      const text = chunk.toString("utf8");
+      for (const line of text.split("\n")) {
+        if (!line.trim()) continue;
+        try {
+          const ev = JSON.parse(line);
+          if (ev && ev.type) events.push(ev);
+        } catch { /* 坏行跳过 */ }
+      }
     }
     events.sort((a, b) => (a.seq || 0) - (b.seq || 0));
     return events;
@@ -225,9 +334,10 @@ export function findLastRequestContext(path, { tailBytes = 8 * 1024 * 1024, maxF
       // 硬性时间预算：host 内置 zstd 在部分环境逐帧解压极慢，绝不能长时间占满主线程
       if (scanned > 0 && (scanned & 7) === 0 && Date.now() > deadline) break;
       try {
-        // 只喂单个帧（到下一个 magic 边界），避免某些 zstd 实现把后续全部帧一起解压
-        const end = i + 1 < offs.length ? offs[i + 1] : buf.length;
-        const text = zstdDecompressSync(buf.subarray(offs[i], end)).toString("utf8");
+        // 只喂单个帧（按帧头长度切），避免某些 zstd 实现把后续全部帧一起解压
+        const frameLen = zstdFrameLength(buf, offs[i]);
+        if (!frameLen) continue;
+        const text = zstdDecompressSync(buf.subarray(offs[i], offs[i] + frameLen)).toString("utf8");
         if (!text.includes("request/context")) continue;
         for (const line of text.split("\n")) {
           if (!line.includes("request/context")) continue;
@@ -254,77 +364,35 @@ export function findLastRequestContext(path, { tailBytes = 8 * 1024 * 1024, maxF
   }
 }
 
-/* ---------------- 独立交接卡 ---------------- */
+/* ---------------- 独立交接卡（调用内置引擎 handoff.js） ----------------
 
-const CUT = 600; // 单条消息截断长度
-
-function clip(s, n = CUT) {
-  const t = String(s || "").replace(/\s+/g, " ").trim();
-  return t.length > n ? t.slice(0, n) + "…" : t;
-}
-
-function filesTouched(events) {
-  const files = [];
-  const seen = new Set();
-  for (const ev of events) {
-    if (ev.type !== "tool/call") continue;
-    const d = ev.data || {};
-    let args = d.arguments;
-    if (typeof args === "string") {
-      try { args = JSON.parse(args); } catch { args = null; }
-    }
-    const fp = args && (args.file_path || args.path || args.filePath);
-    if (typeof fp === "string" && fp && !seen.has(fp)) {
-      seen.add(fp);
-      files.push(fp);
-    }
-  }
-  return files.slice(-15);
-}
-
-/* 这些不是真用户输入，是宿主注入的系统消息/通知，做交接卡时要滤掉 */
-const NOISE_PREFIX = /^(<system-reminder>|\[model changed|Time sampled while preparing)/;
-
-function userRequests(events, n = 3) {
-  const out = [];
-  for (const ev of events) {
-    if (ev.type !== "user/message") continue;
-    const t = textOf(ev.data && (ev.data.message || ev.data));
-    if (t && !NOISE_PREFIX.test(t)) out.push(t);
-  }
-  return out.slice(-n);
-}
+   buildStandaloneCard 保留为对外接口（向后兼容）；内部委托给 handoff.js，
+   保证独立模式与外部 handoff.py 的口径、布局一致。 */
 
 export function buildStandaloneCard(sid, events, stats) {
-  const now = new Date().toISOString();
-  const key = sidKey(sid) || sid;
-  const pct = stats.window ? ((stats.ctxTokens / stats.window) * 100).toFixed(1) : "?";
-  const lines = [
-    `# 交接卡 —— 会话 ${key}`,
-    `生成时间：${now}（独立模式：直接解析会话日志，无 handoff.py）`,
-    `上下文占用：${pct}%（${stats.ctxTokens} / ${stats.window || "?"} tokens）`,
-    `模型：${stats.model || "?"}　轮数：${stats.turns}　步数：${stats.steps}`,
-    "",
-    "## 最近的用户请求",
-  ];
-  const reqs = userRequests(events, 3);
-  if (reqs.length === 0) lines.push("- （尾部窗口内没有用户消息，可能需要更早的日志）");
-  for (const r of reqs) lines.push(`- ${clip(r, 300)}`);
-  lines.push("", "## 最近的助手回复", `- ${clip(stats.lastAssistant || "（无）")}`);
-  const files = filesTouched(events);
-  lines.push("", "## 涉及的文件");
-  if (files.length === 0) lines.push("- （尾部窗口内没有文件操作）");
-  for (const f of files) lines.push(`- ${f}`);
-  lines.push(
-    "",
-    "## 待处理的问题",
-    "- （自动生成无法判断，请人工补充）",
-    "",
-    "## 需要新会话继续的上下文",
-    "- 请在此处补充：当前任务目标、已完成步骤、关键文件路径与行号、下一步该做什么。",
-    "",
-    "---",
-    `原始会话 sid：${sid}`,
-  );
-  return lines.join("\n");
+  const built = buildCardFromEvents(events, { sid });
+  if (!built) {
+    // 仅在事件流为空/不可读时退回轻量骨架；无 usage 由内置引擎输出零指标真卡
+    const key = sidKey(sid) || String(sid || "");
+    return [
+      `# 交接卡 —— 会话 ${key}`,
+      `生成时间：${new Date().toISOString()}（内置引擎：会话日志为空/不可读，骨架降级）`,
+      stats && stats.window
+        ? `上下文占用：${((stats.ctxTokens / stats.window) * 100).toFixed(1)}%（${stats.ctxTokens} / ${stats.window} tokens）`
+        : "",
+      "",
+      "## 状态",
+      "",
+      "- 目标：（会话日志为空/不可读，请人工补充）",
+      "- 卡在哪：",
+      "",
+      "## 下一步",
+      "",
+      "1. ",
+      "",
+      "---",
+      `原始会话 sid：${sid}`,
+    ].filter((x) => x !== "").join("\n");
+  }
+  return built.text;
 }

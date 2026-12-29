@@ -256,8 +256,12 @@ window.__ModuleLoader__.load({
           "找不到会话日志（可能会话未落盘或 sid 不对）：告警等级恒为 ok；交接卡与跳转不受影响。") : null,
         d && d.source === "session-log" ? h("div", { style: { opacity: 0.55, fontSize: "11px", marginBottom: "6px" } },
           "数据源：会话日志（独立模式" + (d.model ? " · " + d.model : "") + "）") : null,
-        d && d.caps && d.caps.handoff === "missing" ? h("div", { style: { color: "#ffd27d", fontSize: "11px", marginBottom: "6px" } },
-          "未找到 handoff.py：将直接解析会话日志生成交接卡（覆盖最近几轮），审计照常。") : null,
+        d && d.caps && d.caps.engine === "builtin" ? h("div", { style: { opacity: 0.55, fontSize: "11px", marginBottom: "6px" } },
+          "交接卡引擎：内置 handoff.js（本插件自带，不依赖其他项目）") : null,
+        d && d.caps && d.caps.engine === "external" && d.caps.handoff === "ready" ? h("div", { style: { opacity: 0.55, fontSize: "11px", marginBottom: "6px" } },
+          "交接卡引擎：外部 handoff.py（token-governance，可选增强）") : null,
+        d && d.caps && d.caps.engine === "external" && d.caps.handoff === "missing" ? h("div", { style: { color: "#ffd27d", fontSize: "11px", marginBottom: "6px" } },
+          "未找到外部 handoff.py：将改用内置 handoff.js 生成交接卡，审计照常。") : null,
 
         h("div", { style: { display: "flex", gap: "6px", flexWrap: "wrap", margin: "6px 0" } },
           h("button", { style: btn, disabled: !!busy, onClick: genCard },
@@ -266,7 +270,7 @@ window.__ModuleLoader__.load({
           card && card.exists ? h("button", { style: btn, disabled: busy === "jump", onClick: jump },
             busy === "jump" ? "跳转中…" : "跳转新会话") : null),
 
-        cardState.generating ? h("div", { style: { opacity: 0.7, fontSize: "11px" } }, "handoff.py 正在解析会话日志…") : null,
+        cardState.generating ? h("div", { style: { opacity: 0.7, fontSize: "11px" } }, "交接卡生成中：解析会话日志…") : null,
         cardState.genNote ? h("div", { style: { color: "#ffd27d", fontSize: "11px" } }, cardState.genNote) : null,
         cardState.genError ? h("div", { style: { color: "#ffb4ab", fontSize: "11px" } }, "生成失败：" + cardState.genError) : null,
         card && card.exists ? h("div", { style: { opacity: 0.65, fontSize: "11px", margin: "2px 0" } },

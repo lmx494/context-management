@@ -1,10 +1,10 @@
 {
   "name": "@lmxzsa/dsh-context-manager",
-  "version": "0.2.5",
+  "version": "0.2.6",
   "publishConfig": {
     "access": "public"
   },
-  "description": "DSH 上下文管理：上下文占用告警、真实交接卡生成（handoff.py）与可修改审计、交接卡审核面板、一键跳转新会话（uiWorkspace.startSession 预填）。",
+  "description": "DSH 上下文管理：上下文占用告警、内置交接卡引擎（handoff.js，自包含不依赖其他项目）生成与可修改审计、交接卡审核面板、一键跳转新会话（uiWorkspace.startSession 预填）。",
   "type": "module",
   "main": "index.js",
   "exports": {
@@ -12,10 +12,10 @@
     "./client": "./client.js"
   },
   "scripts": {
-    "test": "node --test"
+    "test": "node test/run.mjs"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=22.15.0"
   },
   "dsh": {
     "bundle": {
@@ -31,6 +31,7 @@
     "index.js",
     "client.js",
     "sessionlog.js",
+    "handoff.js",
     "cordis.patch.yml",
     "README.md"
   ],

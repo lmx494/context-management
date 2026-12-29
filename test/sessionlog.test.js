@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { zstdCompressSync } from "node:zlib";
-import { sidKey, sessionStats, buildStandaloneCard, findLastRequestContext } from "../sessionlog.js";
+import { sidKey, sessionStats, buildStandaloneCard, readAllEvents, findLastRequestContext } from "../sessionlog.js";
 
 const fakeEvents = [
   { type: "turn/start", seq: 1, data: { turn: 2 } },
@@ -53,10 +53,29 @@ describe("buildStandaloneCard", () => {
   it("produces markdown with requests, reply, files", () => {
     const stats = sessionStats(fakeEvents);
     const md = buildStandaloneCard("session-abcdef12", fakeEvents, stats);
-    assert.ok(md.includes("交接卡 —— 会话 abcdef12"));
-    assert.ok(md.includes("8.1%")); // 81000/1000000
+    assert.ok(md.includes("# auto-abcdef12 · 交接卡"));
     assert.ok(md.includes("collect.py"));
-    assert.ok(md.includes("C:\\\\test\\\\collect.py") || md.includes("collect.py"));
+    assert.ok(md.includes("改过什么（本会话写过的文件）"));
+    assert.ok(md.includes("状态"));
+  });
+});
+
+describe("readAllEvents", () => {
+  it("decodes every frame in the whole file and sorts by seq", () => {
+    const events = [
+      { type: "request/context", seq: 1, data: { provider: "loomy", model: "m1", contextWindow: 1000000 } },
+      { type: "tool/result", seq: 2, data: { ok: true } },
+      { type: "user/message", seq: 3, data: { source: { kind: "user" }, content: [{ type: "text", text: "继续" }] } },
+      { type: "assistant/message", seq: 4, data: { usage: { inputTokens: 10, cacheReadTokens: 20, outputTokens: 3 }, message: { content: [{ type: "text", text: "done" }] } } },
+    ];
+    const got = readAllEvents(writeFakeLog(events));
+    assert.equal(got.length, 4);
+    assert.deepEqual(got.map((e) => e.seq), [1, 2, 3, 4]);
+    assert.equal(got[0].type, "request/context");
+  });
+
+  it("returns an empty array when the file cannot be read", () => {
+    assert.deepEqual(readAllEvents("C:\\definitely\\not\\here.zstd"), []);
   });
 });
 
